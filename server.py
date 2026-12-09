@@ -1,4 +1,3 @@
-# mcp_wsb_server.py
 import os
 import re
 import logging
@@ -37,7 +36,7 @@ async def get_reddit_client():
             user_agent="WSBAnalyzer/1.0 MCP"
         )
     except Exception as e:
-        logger.error(f"Error creating Reddit client: {str(e)}")
+        logger.error(f"Error creating Reddit client: {e}")
         return None
 
 def is_valid_external_link(url: str) -> bool:
@@ -46,10 +45,7 @@ def is_valid_external_link(url: str) -> bool:
         "redgifs.com", "giphy.com", "imgflip.com",
         "youtu.be", "discord.gg",
     ]
-    if any(domain in url for domain in excluded_domains):
-        return False
-
-    return True
+    return not any(domain in url for domain in excluded_domains)
 
 def extract_valid_links(text: str) -> list[str]:
     if not text:
@@ -78,22 +74,12 @@ async def filter_valid_tickers(tickers: list[str]) -> list[str]:
              logger.error(f"Error fetching NASDAQ ticker lists (status {e.response.status_code}): {e}")
              return list(set(ticker.upper() for ticker in tickers))
 
-        valid_symbols = set()
-        try:
-            for line in nasdaq_response.text.splitlines()[1:-1]:  # Skip header and footer
-                parts = line.split('|')
-                if len(parts) > 0:
-                    symbol = parts[0]
-                    valid_symbols.add(symbol)
-
-            for line in other_response.text.splitlines()[1:-1]:  # Skip header and footer
-                 parts = line.split('|')
-                 if len(parts) > 0:
-                    symbol = parts[0]
-                    valid_symbols.add(symbol)
-        except Exception as e:
-            logger.error(f"Error parsing NASDAQ ticker lists: {e}")
-            return list(set(ticker.upper() for ticker in tickers))
+    # Skip each list's header and footer line
+    valid_symbols = {
+        line.split('|')[0]
+        for resp in (nasdaq_response, other_response)
+        for line in resp.text.splitlines()[1:-1]
+    }
 
     unique_tickers = set(ticker.upper() for ticker in tickers)
     return [ticker for ticker in unique_tickers if ticker in valid_symbols]
@@ -191,8 +177,8 @@ async def find_top_posts(min_score: int = 100, min_comments: int = 10, limit: in
         finally:
             await reddit.close()
     except Exception as e:
-        logger.error(f"Error in fetch_posts: {str(e)}")
-        return {"error": f"Failed to fetch posts: {str(e)}"}
+        logger.error(f"Error in find_top_posts: {e}")
+        return {"error": f"Failed to fetch posts: {e}"}
 
 @mcp.tool()
 async def fetch_post_details(post_id: str, ctx: Context = None) -> dict:
@@ -259,7 +245,7 @@ async def fetch_post_details(post_id: str, ctx: Context = None) -> dict:
                         "author": author_name
                     })
                 except Exception as e:
-                    logger.warning(f"Error processing comment: {str(e)}")
+                    logger.warning(f"Error processing comment: {e}")
 
             # Combine all found links
             all_links = list(set(content_links + comment_links))
@@ -289,8 +275,8 @@ async def fetch_post_details(post_id: str, ctx: Context = None) -> dict:
         finally:
             await reddit.close()
     except Exception as e:
-        logger.error(f"Error in fetch_post_details: {str(e)}")
-        return {"error": f"Failed to fetch post details: {str(e)}"}
+        logger.error(f"Error in fetch_post_details: {e}")
+        return {"error": f"Failed to fetch post details: {e}"}
 
 @mcp.tool()
 async def fetch_batch_post_details(post_ids: list[str], ctx: Context = None) -> dict:
@@ -371,11 +357,6 @@ async def fetch_detailed_wsb_posts(min_score: int = 100, min_comments: int = 10,
     # Step 2: Fetch detailed information for the filtered posts
     # Pass the context down to fetch_batch_post_details for finer-grained progress within that step
     details_result = await fetch_batch_post_details(post_ids=post_ids, ctx=ctx) # Pass context here
-
-    if "error" in details_result:
-        logger.error(f"Error during batch detail fetch in fetch_detailed_wsb_posts: {details_result['error']}")
-        # Progress reporting is handled within fetch_batch_post_details if ctx is passed
-        return {"error": f"Failed during batch detail fetch: {details_result['error']}"}
 
     # Progress reporting completion is handled within fetch_batch_post_details
     logger.info(f"Successfully fetched details for {len(details_result.get('posts', {}))} posts.")
@@ -478,12 +459,10 @@ async def get_external_links(min_score: int = 100, min_comments: int = 10, limit
 
     # Get details for all posts
     details_result = await fetch_batch_post_details(post_ids)
-    if "error" in details_result:
-        return {"error": details_result["error"]}
 
     # Extract all links
     all_links = []
-    for post_id, post_detail in details_result["posts"].items():
+    for post_detail in details_result["posts"].values():
         if "extracted_links" in post_detail:
             all_links.extend(post_detail["extracted_links"])
 
