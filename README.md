@@ -6,8 +6,8 @@
 
 A Model Context Protocol (MCP) server that provides real-time WallStreetBets data for analysis with Claude or other LLM clients.
 
-<a href="https://glama.ai/mcp/servers/@ferdousbhai/wsb-analyst-mcp">
-  <img width="380" height="200" src="https://glama.ai/mcp/servers/@ferdousbhai/wsb-analyst-mcp/badge" alt="WSB Analyst Server MCP server" />
+<a href="https://glama.ai/mcp/servers/ferdousbhai/wsb-analyst-mcp">
+  <img width="380" height="200" src="https://glama.ai/mcp/servers/ferdousbhai/wsb-analyst-mcp/badge" alt="WSB Analyst Server MCP server" />
 </a>
 
 ## Trading options?
@@ -85,12 +85,7 @@ Restart Claude Desktop
 
 ## Using with Claude Desktop
 
-Once configured, you can interact with the WSB Analyst server through Claude:
-
-1. Open Claude Desktop
-2. You should see a hammer icon in the bottom right corner of the message input box
-3. Click the hammer to see available tools
-4. Access prompt templates via slash commands (e.g., `/analyze_wsb_market`)
+Once configured, the server's tools and prompts appear in the client's tools/connectors menu.
 
 Example queries:
 
@@ -131,9 +126,14 @@ Fetch and filter WSB posts, then get detailed information including top comments
 
 Collects all external links from top posts.
 
-### `get_trending_tickers`
+### `get_top_trending_tickers`
 
-Identifies and returns a list of stock tickers frequently mentioned or discussed in recent top WSB posts.
+Top tickers from ApeWisdom by upvotes and mentions, kept only if listed on NASDAQ or other US exchanges.
+
+Parameters:
+
+- `num_stocks` (default: 20): Number of top tickers to take by upvotes and by mentions
+- `filter` (default: `wallstreetbets`): ApeWisdom filter category (e.g., `wallstreetbets`, `all`)
 
 ## Prompt Templates
 
@@ -147,7 +147,7 @@ Creates a prompt focused on what's moving specific stocks or the overall market.
 
 ## Integrating with Firecrawl MCP Server
 
-For enhanced analysis capabilities, especially when dealing with external links found in WSB posts, you can integrate this server with the [Firecrawl MCP Server](https://github.com/mendableai/firecrawl-mcp-server). This allows your LLM agent to not only identify links shared on WSB but also scrape and analyze the content of those linked pages.
+For enhanced analysis capabilities, especially when dealing with external links found in WSB posts, you can integrate this server with the [Firecrawl MCP Server](https://github.com/firecrawl/firecrawl-mcp-server). This allows your LLM agent to not only identify links shared on WSB but also scrape and analyze the content of those linked pages.
 
 ## License
 
