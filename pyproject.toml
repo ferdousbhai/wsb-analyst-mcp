@@ -9,10 +9,9 @@ authors = [
     {name = "Ferdous", email = "ferdous@hey.com"},
 ]
 dependencies = [
-    "asyncpraw>=7.8.1",
-    "httpx>=0.28.1",
-    "mcp[cli]>=1.6.0",
-    "pydantic>=2.11.3",
+    "asyncpraw>=8.0.3",
+    "httpx2>=2.18.1",
+    "mcp>=2.3.0",
 ]
 classifiers = [
     "License :: OSI Approved :: MIT License",

@@ -4,11 +4,10 @@ import re
 import logging
 import heapq
 import time
-import httpx
+import httpx2
 
 import asyncpraw
-from pydantic import BaseModel, Field
-from mcp.server.fastmcp import FastMCP, Context
+from mcp.server.mcpserver import MCPServer, Context
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -19,21 +18,7 @@ CACHE_EXPIRY = {}
 CACHE_TTL = 300  # Cache time-to-live in seconds (5 minutes)
 # --- End Cache Configuration ---
 
-mcp = FastMCP("WSB Analyst", dependencies=["asyncpraw", "pydantic", "httpx"])
-
-class Comment(BaseModel):
-    content: str
-    score: int
-    author: str
-
-class Post(BaseModel):
-    url: str
-    title: str
-    selftext: str
-    upvote_ratio: float
-    link_flair_text: str
-    top_comments: list[Comment] = Field(default_factory=list)
-    extracted_links: list[str] = Field(default_factory=list)
+mcp = MCPServer("WSB Analyst")
 
 # ---- Helper functions ----
 
@@ -80,16 +65,16 @@ def extract_valid_links(text: str) -> list[str]:
 
 async def filter_valid_tickers(tickers: list[str]) -> list[str]:
     """Filter out invalid tickers using NASDAQ's symbol list."""
-    async with httpx.AsyncClient() as client:
+    async with httpx2.AsyncClient() as client:
         try:
             nasdaq_response = await client.get("https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt")
             other_response = await client.get("https://www.nasdaqtrader.com/dynamic/SymDir/otherlisted.txt")
             nasdaq_response.raise_for_status()
             other_response.raise_for_status()
-        except httpx.RequestError as e:
+        except httpx2.RequestError as e:
             logger.error(f"Error fetching NASDAQ ticker lists: {e}")
             return list(set(ticker.upper() for ticker in tickers))
-        except httpx.HTTPStatusError as e:
+        except httpx2.HTTPStatusError as e:
              logger.error(f"Error fetching NASDAQ ticker lists (status {e.response.status_code}): {e}")
              return list(set(ticker.upper() for ticker in tickers))
 
@@ -248,7 +233,7 @@ async def fetch_post_details(post_id: str, ctx: Context = None) -> dict:
                 await ctx.report_progress(2, 3)
 
             await submission.comments.replace_more(limit=0)
-            comments = await submission.comments.list()
+            comments = submission.comments.list()
             top_comments = sorted(comments, key=lambda c: c.score, reverse=True)[:10]
 
             # Extract links
@@ -412,16 +397,16 @@ async def get_top_trending_tickers(num_stocks: int = 20, filter: str = "wallstre
     api_url = f"https://apewisdom.io/api/v1.0/filter/{filter}"
     logger.info(f"Fetching trending tickers from {api_url}")
 
-    async with httpx.AsyncClient() as client:
+    async with httpx2.AsyncClient() as client:
         try:
             response = await client.get(api_url)
             response.raise_for_status() # Raise exception for bad status codes
             data = response.json()
             logger.info(f"Successfully fetched data from ApeWisdom for filter '{filter}'")
-        except httpx.RequestError as e:
+        except httpx2.RequestError as e:
             logger.error(f"Error fetching from ApeWisdom: {e}")
             return []
-        except httpx.HTTPStatusError as e:
+        except httpx2.HTTPStatusError as e:
              logger.error(f"ApeWisdom API returned error {e.response.status_code}: {e}")
              return []
         except Exception as e: # Catch potential JSON decoding errors etc.
