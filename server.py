@@ -11,15 +11,25 @@ from mcp.server.mcpserver import MCPServer, Context
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# --- Cache Configuration ---
-CACHE_DATA = {}
-CACHE_EXPIRY = {}
 CACHE_TTL = 300  # Cache time-to-live in seconds (5 minutes)
-# --- End Cache Configuration ---
+CACHE: dict[str, tuple[float, dict]] = {}  # key -> (expiry, value)
 
 mcp = MCPServer("WSB Analyst")
 
 # ---- Helper functions ----
+
+def cache_get(key: str) -> dict | None:
+    entry = CACHE.get(key)
+    if entry and entry[0] > time.time():
+        logger.info(f"Cache hit for {key}")
+        return entry[1]
+    return None
+
+def cache_put(key: str, value: dict) -> None:
+    now = time.time()
+    for expired in [k for k, (expiry, _) in CACHE.items() if expiry <= now]:
+        del CACHE[expired]
+    CACHE[key] = (now + CACHE_TTL, value)
 
 async def get_reddit_client():
     try:
@@ -100,16 +110,11 @@ async def find_top_posts(min_score: int = 100, min_comments: int = 10, limit: in
     Returns:
         A dictionary with filtered posts data
     """
-    # --- Cache Check ---
     # Sort flairs to ensure consistent key regardless of order
     excluded_flairs_tuple = tuple(sorted(excluded_flairs))
     cache_key = f"find_top_posts:{min_score}:{min_comments}:{limit}:{excluded_flairs_tuple}"
-    current_time = time.time()
-    if cache_key in CACHE_DATA and current_time < CACHE_EXPIRY.get(cache_key, 0):
-        logger.info(f"Cache hit for {cache_key}")
-        return CACHE_DATA[cache_key]
-    logger.info(f"Cache miss for {cache_key}")
-    # --- End Cache Check ---
+    if (cached := cache_get(cache_key)) is not None:
+        return cached
 
     try:
         if ctx:
@@ -167,11 +172,7 @@ async def find_top_posts(min_score: int = 100, min_comments: int = 10, limit: in
                 "posts": top_posts
             }
 
-            # --- Cache Store ---
-            CACHE_DATA[cache_key] = result
-            CACHE_EXPIRY[cache_key] = current_time + CACHE_TTL
-            logger.info(f"Cached result for {cache_key} with TTL {CACHE_TTL}s")
-            # --- End Cache Store ---
+            cache_put(cache_key, result)
 
             return result
         finally:
@@ -191,14 +192,9 @@ async def fetch_post_details(post_id: str, ctx: Context = None) -> dict:
     Returns:
         Detailed post data including comments and extracted links
     """
-    # --- Cache Check ---
     cache_key = f"fetch_post_details:{post_id}"
-    current_time = time.time()
-    if cache_key in CACHE_DATA and current_time < CACHE_EXPIRY.get(cache_key, 0):
-        logger.info(f"Cache hit for {cache_key}")
-        return CACHE_DATA[cache_key]
-    logger.info(f"Cache miss for {cache_key}")
-    # --- End Cache Check ---
+    if (cached := cache_get(cache_key)) is not None:
+        return cached
 
     try:
         if ctx:
@@ -262,11 +258,7 @@ async def fetch_post_details(post_id: str, ctx: Context = None) -> dict:
                 "extracted_links": all_links
             }
 
-            # --- Cache Store ---
-            CACHE_DATA[cache_key] = result
-            CACHE_EXPIRY[cache_key] = current_time + CACHE_TTL
-            logger.info(f"Cached result for {cache_key} with TTL {CACHE_TTL}s")
-            # --- End Cache Store ---
+            cache_put(cache_key, result)
 
             if ctx:
                 await ctx.report_progress(3, 3)
