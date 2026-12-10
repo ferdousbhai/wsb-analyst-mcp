@@ -4,7 +4,7 @@
 
 [![Trust Score](https://archestra.ai/mcp-catalog/api/badge/quality/ferdousbhai/wsb-analyst-mcp)](https://archestra.ai/mcp-catalog/ferdousbhai__wsb-analyst-mcp)
 
-A Model Context Protocol (MCP) server that provides real-time WallStreetBets data for analysis with Claude or other LLM clients.
+A Model Context Protocol (MCP) server for reading WallStreetBets posts, comments, shared links, and trending tickers from Claude or other MCP clients.
 
 <a href="https://glama.ai/mcp/servers/ferdousbhai/wsb-analyst-mcp">
   <img width="380" height="200" src="https://glama.ai/mcp/servers/ferdousbhai/wsb-analyst-mcp/badge" alt="WSB Analyst Server MCP server" />
@@ -22,12 +22,11 @@ Any MCP client that speaks Streamable HTTP can use the same address. The public 
 
 ## Features
 
-- **Fetch WallStreetBets Posts**: Filter posts by score, comment count, and content type
-- **Detailed Post Analysis**: Extract comments, links, and metadata from posts
-- **External Link Collection**: Gather links being shared in WSB discussions
-- **Analysis Templates**: Ready-to-use prompt templates for market analysis
-- **Progress Reporting**: Real-time progress updates during data collection
-- **MCP Integration**: Seamless integration with Claude Desktop and other MCP clients
+- Filter hot WallStreetBets posts by score, comment count, and flair
+- Fetch post details, top 10 comments, and external links (cached for 5 minutes)
+- Pull trending tickers from ApeWisdom filtered against US exchange symbol lists
+- Include prompt templates for market analysis and ticker movers
+- Report MCP progress updates during multi-step fetches
 
 ## Requirements
 
@@ -37,21 +36,18 @@ Any MCP client that speaks Streamable HTTP can use the same address. The public 
 
 ## Setting Up Reddit API Credentials
 
-To use this server, you need to create a Reddit application to get API credentials:
+Create a Reddit script app to get `REDDIT_CLIENT_ID` and `REDDIT_CLIENT_SECRET`:
 
-1. Log in to your Reddit account
-2. Navigate to [https://www.reddit.com/prefs/apps](https://www.reddit.com/prefs/apps)
-3. Scroll down and click "create another app..." or "create an app..."
-4. Fill in the following details:
-   - **name**: WSB Analyst MCP (or any name you prefer)
-   - **app type**: select "script"
-   - **description**: Optional description of your application
-   - **about url**: Can be left blank
-   - **redirect uri**: Use `http://localhost:8000` (any valid URL works as we don't use OAuth)
-5. Click "create app"
-6. After creation, note down:
-   - **client_id**: The string under the app name (appears right under "personal use script")
-   - **client_secret**: The string labeled "secret"
+1. Sign in to Reddit and open [reddit.com/prefs/apps](https://www.reddit.com/prefs/apps).
+2. Click **create another app...** (or **create an app...**).
+3. Fill in the required fields:
+   - `name`: any name (e.g., `WSB Analyst MCP`)
+   - `app type`: **script**
+   - `redirect uri`: `http://localhost:8000` (required by Reddit's form; any valid URL works)
+4. Click **create app**.
+5. Copy the credentials from the new app entry:
+   - `REDDIT_CLIENT_ID`: the string directly under **personal use script**
+   - `REDDIT_CLIENT_SECRET`: the string labeled **secret**
 
 ## Configuration for Claude Desktop
 
@@ -81,7 +77,7 @@ Add the following configuration:
 }
 ```
 
-Restart Claude Desktop
+Restart Claude Desktop.
 
 ## Using with Claude Desktop
 
@@ -97,18 +93,18 @@ Example queries:
 
 ### `find_top_posts`
 
-Fetch and filter WSB posts based on criteria.
+Fetches the top 50 hot `r/wallstreetbets` posts, filters them by score, comment count, and flair, and returns the highest-scoring matches. Cached for 5 minutes.
 
 Parameters:
 
-- `min_score` (default: 100): Minimum score (upvotes) required
-- `min_comments` (default: 10): Minimum number of comments required
-- `limit` (default: 10): Maximum number of posts to return
-- `excluded_flairs` (default: `["Meme", "Shitpost", "Gain", "Loss"]`): List of post flairs to exclude.
+- `min_score` (default: 100): Minimum upvotes required
+- `min_comments` (default: 10): Minimum comments required
+- `limit` (default: 10): Maximum posts to return
+- `excluded_flairs` (default: `["Meme", "Shitpost", "Gain", "Loss"]`): Post flairs to exclude
 
 ### `fetch_post_details`
 
-Fetch detailed information about a specific WSB post including top comments.
+Fetches metadata, top 10 comments, and extracted external links for a WSB post. Cached for 5 minutes.
 
 Parameters:
 
@@ -116,15 +112,15 @@ Parameters:
 
 ### `fetch_batch_post_details`
 
-Fetches details for multiple posts efficiently.
+Fetches details for a list of Reddit post IDs (`post_ids`).
 
 ### `fetch_detailed_wsb_posts`
 
-Fetch and filter WSB posts, then get detailed information including top comments and links for each.
+Filters hot WSB posts and fetches full details, top comments, and external links for each match. Accepts the same parameters as `find_top_posts`.
 
 ### `get_external_links`
 
-Collects all external links from top posts.
+Collects sorted, unique external links from top WSB posts and their top comments. Accepts `min_score`, `min_comments`, and `limit` (same defaults as `find_top_posts`).
 
 ### `get_top_trending_tickers`
 
@@ -139,15 +135,15 @@ Parameters:
 
 ### `/analyze_wsb_market`
 
-Provides a template prompt to guide an LLM in performing a comprehensive market analysis using the available tools (`fetch_detailed_wsb_posts`, `get_external_links`). It instructs the LLM on the structure and focus of the analysis.
+Builds a structured WSB market report using `fetch_detailed_wsb_posts` and `get_external_links`.
 
 ### `/find_market_movers`
 
-Creates a prompt focused on what's moving specific stocks or the overall market. This prompt guides the LLM to use tools like `find_top_posts` and `fetch_post_details` or `fetch_batch_post_details`.
+Analyzes catalysts and sentiment for an optional `ticker` or across the most active WSB stocks, using `find_top_posts` with `fetch_post_details` or `fetch_batch_post_details`.
 
 ## Integrating with Firecrawl MCP Server
 
-For enhanced analysis capabilities, especially when dealing with external links found in WSB posts, you can integrate this server with the [Firecrawl MCP Server](https://github.com/firecrawl/firecrawl-mcp-server). This allows your LLM agent to not only identify links shared on WSB but also scrape and analyze the content of those linked pages.
+Pair this server with the [Firecrawl MCP Server](https://github.com/firecrawl/firecrawl-mcp-server) so your MCP client can scrape and read the pages returned by `get_external_links` and `fetch_post_details`.
 
 ## License
 
