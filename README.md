@@ -25,7 +25,7 @@ Any MCP client that speaks Streamable HTTP can use the same address. The public 
 ## Features
 
 - Filter hot WallStreetBets posts by score, comment count, and flair
-- Fetch post details, top 10 comments, and external links (cached for 5 minutes)
+- Fetch post details, comments, and external links (cached for 5 minutes)
 - Pull trending tickers from ApeWisdom filtered against US exchange symbol lists
 - Include prompt templates for market analysis and ticker movers
 - Report MCP progress updates during multi-step fetches
@@ -95,7 +95,7 @@ Example queries:
 
 ### `find_top_posts`
 
-Fetches the top 50 hot `r/wallstreetbets` posts, filters them by score, comment count, and flair, and returns the highest-scoring matches. Cached for 5 minutes.
+Scans hot `r/wallstreetbets` posts (paginating the full hot listing unless `scan_limit` is set), filters them by score, comment count, and flair, and returns the highest-scoring matches along with scan metadata (`scanned_posts`, `matched_posts`, `scan_truncated`). Cached for 5 minutes.
 
 Parameters:
 
@@ -103,30 +103,32 @@ Parameters:
 - `min_comments` (default: 10): Minimum comments required
 - `limit` (default: 10): Maximum posts to return
 - `excluded_flairs` (default: `["Meme", "Shitpost", "Gain", "Loss"]`): Post flairs to exclude
+- `scan_limit` (default: `null`): Optional maximum number of hot posts to scan (must be at least `limit` when set)
 
 ### `fetch_post_details`
 
-Fetches metadata, top 10 comments, and extracted external links for a WSB post. Cached for 5 minutes.
+Fetches metadata, loaded comments (sorted by score), comment truncation metadata (`loaded_comments`, `total_comments`, `comments_truncated`), and external links extracted from the post and all loaded comments. Cached for 5 minutes.
 
 Parameters:
 
 - `post_id`: Reddit post ID
+- `comment_limit` (default: `null`): Optional maximum number of top-scored comments to return (all loaded comments when omitted)
 
 ### `fetch_batch_post_details`
 
-Fetches details for a list of Reddit post IDs (`post_ids`).
+Fetches details for a list of Reddit post IDs (`post_ids`), with an optional `comment_limit` per post.
 
 ### `fetch_detailed_wsb_posts`
 
-Filters hot WSB posts and fetches full details, top comments, and external links for each match. Accepts the same parameters as `find_top_posts`.
+Filters hot WSB posts and fetches full details, comments, and external links for each match. Accepts the same parameters as `find_top_posts` plus optional `comment_limit`.
 
 ### `get_external_links`
 
-Collects sorted, unique external links from top WSB posts and their top comments. Accepts `min_score`, `min_comments`, and `limit` (same defaults as `find_top_posts`).
+Collects sorted, unique external links from top WSB posts and all of their loaded comments. Accepts `min_score`, `min_comments`, `limit`, `excluded_flairs`, and `scan_limit` (same defaults as `find_top_posts`).
 
 ### `get_top_trending_tickers`
 
-Top tickers from ApeWisdom by upvotes and mentions, kept only if listed on NASDAQ or other US exchanges.
+Fetches all ApeWisdom pages for a filter, keeps tickers listed on NASDAQ or other US exchanges, and returns the top tickers by upvotes and by mentions.
 
 Parameters:
 
