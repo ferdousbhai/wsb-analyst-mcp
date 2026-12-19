@@ -9,8 +9,6 @@ authors = [
     {name = "Ferdous", email = "ferdous@hey.com"},
 ]
 dependencies = [
-    "asyncpraw>=8.0.3",
-    "httpx2>=2.18.1",
     "mcp>=2.3.0",
 ]
 classifiers = [

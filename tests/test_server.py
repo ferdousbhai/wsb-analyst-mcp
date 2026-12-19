@@ -1,153 +1,130 @@
+import base64
+import json
+import threading
 import unittest
-from types import SimpleNamespace
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import AsyncMock, patch
+from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, urlsplit
 
-import httpx2
 from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 
 import server
 
-
-class FakeListingGenerator:
-    """Async iterator mimicking AsyncPRAW's ListingGenerator."""
-
-    def __init__(self, posts, limit=None, exhausted_at_end=False):
-        self._posts = list(posts)
-        self.limit = limit
-        self._index = 0
-        self._exhausted = False
-        self._listing = None
-        self._list_index = 0
-        self._exhausted_at_end = exhausted_at_end
-
-    def __aiter__(self):
-        return self
-
-    async def __anext__(self):
-        if self.limit is not None and self._index >= self.limit:
-            raise StopAsyncIteration
-        if self._index >= len(self._posts):
-            self._exhausted = True
-            raise StopAsyncIteration
-        item = self._posts[self._index]
-        self._index += 1
-        self._listing = self._posts[: self._index]
-        self._list_index = self._index
-        if self._exhausted_at_end and self._index >= len(self._posts):
-            self._exhausted = True
-        return item
+CREDENTIALS = {"REDDIT_CLIENT_ID": "id", "REDDIT_CLIENT_SECRET": "secret"}
+HOT_PATH = "/r/wallstreetbets/hot.json"
 
 
 def make_post(
     post_id: str,
     score: int = 200,
     num_comments: int = 20,
-    flair: str = "DD",
+    flair: str | None = "DD",
     selftext: str = "",
     is_self: bool = True,
     url: str = "",
 ):
-    return SimpleNamespace(
-        id=post_id,
-        permalink=f"/r/wallstreetbets/comments/{post_id}/title/",
-        title=f"Title {post_id}",
-        selftext=selftext,
-        is_self=is_self,
-        url=url or f"https://www.reddit.com/r/wallstreetbets/comments/{post_id}/title/",
-        score=score,
-        num_comments=num_comments,
-        upvote_ratio=0.95,
-        link_flair_text=flair,
-        created_utc=1700000000.0,
-    )
+    return {
+        "id": post_id,
+        "permalink": f"/r/wallstreetbets/comments/{post_id}/title/",
+        "title": f"Title {post_id}",
+        "selftext": selftext,
+        "is_self": is_self,
+        "url": url or f"https://www.reddit.com/r/wallstreetbets/comments/{post_id}/title/",
+        "score": score,
+        "num_comments": num_comments,
+        "upvote_ratio": 0.95,
+        "link_flair_text": flair,
+        "created_utc": 1700000000.0,
+    }
 
 
-def make_comment(score: int, body: str, author_name: str | None = "trader"):
-    author = SimpleNamespace(name=author_name) if author_name is not None else None
-    return SimpleNamespace(score=score, body=body, author=author)
+def listing(children, after=None):
+    return {"kind": "Listing", "data": {"children": children, "after": after}}
 
 
-class FakeCommentForest:
-    def __init__(self, comments, unreplaced_more=None):
-        self._comments = list(comments)
-        self._unreplaced_more = list(unreplaced_more or [])
-        self.replace_more = AsyncMock(return_value=self._unreplaced_more)
+def make_comment(score: int, body: str, author: str = "trader", replies=()):
+    return {
+        "kind": "t1",
+        "data": {
+            "score": score,
+            "body": body,
+            "author": author,
+            "replies": listing(list(replies)) if replies else "",
+        },
+    }
 
-    def list(self):
-        return list(self._comments)
+
+def make_more(count: int = 5):
+    return {"kind": "more", "data": {"count": count, "children": []}}
 
 
-class FakeSubreddit:
-    def __init__(self, posts, exhausted_at_end=False):
-        self._posts = list(posts)
-        self._exhausted_at_end = exhausted_at_end
-        self.hot_calls = []
-
-    def hot(self, limit=None):
-        self.hot_calls.append(limit)
-        return FakeListingGenerator(
-            self._posts,
-            limit=limit,
-            exhausted_at_end=self._exhausted_at_end,
-        )
+def http_error(status: int, reason: str = "Error"):
+    error = HTTPError("https://example.com", status, reason, {}, None)
+    error.close()
+    return error
 
 
 class FakeReddit:
-    def __init__(self, posts=None, submissions=None, exhausted_at_end=False):
-        self.subreddit_obj = FakeSubreddit(posts or [], exhausted_at_end=exhausted_at_end)
-        self._submissions = submissions or {}
-        self.closed = False
+    """Serves Reddit's OAuth2 and listing JSON in place of server.http_fetch."""
 
-    async def subreddit(self, name):
-        assert name == "wallstreetbets"
-        return self.subreddit_obj
+    def __init__(self, posts=(), submissions=None):
+        self.posts = list(posts)
+        self.submissions = submissions or {}  # post ID -> (post, comment children)
+        self.token_requests = 0
+        self.requests = []  # (path, query params) of each API request
+        self.failures = []  # Raised in order by the next API requests
+        self.headers = {}
 
-    async def submission(self, id):
-        return self._submissions[id]
+    def __call__(self, url, headers=None, data=None):
+        if url == server.REDDIT_TOKEN_URL:
+            self.token_requests += 1
+            return json.dumps({"access_token": f"token{self.token_requests}"}).encode(), {}
 
-    async def close(self):
-        self.closed = True
+        assert headers["Authorization"] == f"Bearer token{self.token_requests}"
+        parts = urlsplit(url)
+        params = {key: values[0] for key, values in parse_qs(parts.query).items()}
+        self.requests.append((parts.path, params))
+        if self.failures:
+            raise self.failures.pop(0)
+
+        if parts.path == HOT_PATH:
+            start = int(params.get("after", 0))
+            end = start + int(params["limit"])
+            page = [{"kind": "t3", "data": post} for post in self.posts[start:end]]
+            payload = listing(page, after=str(end) if end < len(self.posts) else None)
+        else:
+            post_id = parts.path.removeprefix("/comments/").removesuffix(".json")
+            post, comments = self.submissions[post_id]
+            payload = [listing([{"kind": "t3", "data": post}]), listing(comments)]
+        return json.dumps(payload).encode(), self.headers
+
+    @property
+    def page_limits(self):
+        return [params["limit"] for path, params in self.requests if path == HOT_PATH]
 
 
-class FakeHTTPResponse:
-    def __init__(self, url: str, status_code: int = 200, json_data=None, text: str = ""):
-        self.url = url
-        self.status_code = status_code
-        self._json_data = json_data
-        self.text = text
-        self.request = httpx2.Request("GET", url)
+class FakeHTTP:
+    """Maps each URL to a JSON payload, raw bytes, or exception in place of server.http_fetch."""
 
-    def raise_for_status(self):
-        if self.status_code >= 400:
-            raise httpx2.HTTPStatusError(
-                f"HTTP {self.status_code}",
-                request=self.request,
-                response=httpx2.Response(self.status_code, request=self.request),
-            )
-
-    def json(self):
-        if isinstance(self._json_data, Exception):
-            raise self._json_data
-        return self._json_data
-
-
-class FakeAsyncClient:
-    def __init__(self, handler):
-        self._handler = handler
+    def __init__(self, responses):
+        self.responses = responses
         self.requested_urls = []
 
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, exc_type, exc, tb):
-        return False
-
-    async def get(self, url, *args, **kwargs):
+    def __call__(self, url, headers=None, data=None):
         self.requested_urls.append(url)
-        result = self._handler(url)
-        if isinstance(result, Exception):
-            raise result
-        return result
+        response = self.responses[url]
+        if isinstance(response, Exception):
+            raise response
+        return response if isinstance(response, bytes) else json.dumps(response).encode(), {}
+
+
+@contextmanager
+def serve(fake):
+    """Answer the server's HTTP requests from a fake, with Reddit credentials set."""
+    with patch.dict("os.environ", CREDENTIALS), patch.object(server, "http_fetch", fake):
+        yield fake
 
 
 class TestFindTopPosts(unittest.IsolatedAsyncioTestCase):
@@ -162,11 +139,10 @@ class TestFindTopPosts(unittest.IsolatedAsyncioTestCase):
         )
         fake_reddit = FakeReddit(posts=posts)
 
-        with patch.object(server, "get_reddit_client", AsyncMock(return_value=fake_reddit)):
+        with serve(fake_reddit):
             result = await server.find_top_posts(limit=60)
 
-        self.assertEqual(fake_reddit.subreddit_obj.hot_calls, [None])
-        self.assertTrue(fake_reddit.closed)
+        self.assertEqual(fake_reddit.page_limits, ["100", "100"])
         self.assertEqual(result["count"], 60)
         self.assertEqual(result["matched_posts"], 65)
         self.assertEqual(result["scanned_posts"], 120)
@@ -178,7 +154,7 @@ class TestFindTopPosts(unittest.IsolatedAsyncioTestCase):
         posts = [make_post(f"p{i}", score=500, num_comments=20, flair="DD") for i in range(5)]
         fake_reddit = FakeReddit(posts=posts)
 
-        with patch.object(server, "get_reddit_client", AsyncMock(return_value=fake_reddit)):
+        with serve(fake_reddit):
             result = await server.find_top_posts(limit=3)
 
         self.assertEqual([p["id"] for p in result["posts"]], ["p0", "p1", "p2"])
@@ -188,10 +164,10 @@ class TestFindTopPosts(unittest.IsolatedAsyncioTestCase):
         posts = [make_post(f"p{i}", score=100 + i, flair="DD") for i in range(80)]
         fake_reddit = FakeReddit(posts=posts)
 
-        with patch.object(server, "get_reddit_client", AsyncMock(return_value=fake_reddit)):
+        with serve(fake_reddit):
             result = await server.find_top_posts(limit=5, scan_limit=20)
 
-        self.assertEqual(fake_reddit.subreddit_obj.hot_calls, [20])
+        self.assertEqual(fake_reddit.page_limits, ["20"])
         self.assertEqual(result["scanned_posts"], 20)
         self.assertTrue(result["scan_truncated"])
         self.assertEqual(result["posts"][0]["id"], "p19")
@@ -200,42 +176,35 @@ class TestFindTopPosts(unittest.IsolatedAsyncioTestCase):
         posts = [make_post(f"p{i}", score=100 + i, flair="DD") for i in range(15)]
         fake_reddit_short = FakeReddit(posts=posts)
 
-        with patch.object(server, "get_reddit_client", AsyncMock(return_value=fake_reddit_short)):
+        with serve(fake_reddit_short):
             short_result = await server.find_top_posts(limit=5, scan_limit=20)
         self.assertEqual(short_result["scanned_posts"], 15)
         self.assertFalse(short_result["scan_truncated"])
 
         server.CACHE.clear()
         exact_posts = [make_post(f"p{i}", score=100 + i, flair="DD") for i in range(20)]
-        fake_reddit_exact = FakeReddit(posts=exact_posts, exhausted_at_end=True)
+        fake_reddit_exact = FakeReddit(posts=exact_posts)
 
-        with patch.object(server, "get_reddit_client", AsyncMock(return_value=fake_reddit_exact)):
+        with serve(fake_reddit_exact):
             exact_result = await server.find_top_posts(limit=5, scan_limit=20)
         self.assertEqual(exact_result["scanned_posts"], 20)
         self.assertFalse(exact_result["scan_truncated"])
 
     async def test_cache_key_separates_scan_limit_values(self):
         posts = [make_post(f"p{i}", score=100 + i, flair="DD") for i in range(60)]
-        reddit_calls = []
 
-        async def make_client():
-            client = FakeReddit(posts=posts)
-            reddit_calls.append(client)
-            return client
-
-        with patch.object(server, "get_reddit_client", side_effect=make_client):
+        with serve(FakeReddit(posts=posts)) as fake_reddit:
             limited = await server.find_top_posts(limit=5, scan_limit=20)
             full = await server.find_top_posts(limit=5, scan_limit=None)
             full_cached = await server.find_top_posts(limit=5, scan_limit=None)
 
-        self.assertEqual(len(reddit_calls), 2)
+        self.assertEqual(fake_reddit.token_requests, 2)
         self.assertEqual(limited["scanned_posts"], 20)
         self.assertEqual(full["scanned_posts"], 60)
         self.assertEqual(full_cached, full)
 
     async def test_rejects_invalid_limit_and_scan_limit(self):
-        mock_client = AsyncMock()
-        with patch.object(server, "get_reddit_client", mock_client):
+        with serve(FakeReddit()) as fake_reddit:
             err_zero_limit = await server.find_top_posts(limit=0)
             err_zero_scan = await server.find_top_posts(limit=5, scan_limit=0)
             err_smaller_scan = await server.find_top_posts(limit=20, scan_limit=10)
@@ -243,36 +212,35 @@ class TestFindTopPosts(unittest.IsolatedAsyncioTestCase):
         self.assertIn("error", err_zero_limit)
         self.assertIn("error", err_zero_scan)
         self.assertIn("error", err_smaller_scan)
-        mock_client.assert_not_awaited()
+        self.assertEqual(fake_reddit.token_requests, 0)
 
 
 class TestFetchPostDetailsAndLinks(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         server.CACHE.clear()
 
-    def _make_submission(self, post_id="sub1", num_loaded=15, num_comments=None, unreplaced_more=None):
+    def _make_submission(self, post_id="sub1", num_loaded=15, num_comments=None, more=()):
         comments = [
             make_comment(
                 score=100 - i,
                 body=f"Comment {i} https://example.com/comment-{i}",
-                author_name=f"user_{i}" if i != 2 else None,
+                author=f"user_{i}" if i != 2 else "[deleted]",
             )
             for i in range(num_loaded)
         ]
-        submission = make_post(
+        post = make_post(
             post_id=post_id,
             score=500,
             num_comments=num_loaded if num_comments is None else num_comments,
             selftext="Post body https://example.com/post-link",
         )
-        submission.comments = FakeCommentForest(comments, unreplaced_more=unreplaced_more)
-        return submission
+        return post, [*comments, *more]
 
     async def test_returns_all_loaded_comments_by_default(self):
         sub = self._make_submission(num_loaded=25, num_comments=25)
         fake_reddit = FakeReddit(submissions={"sub1": sub})
 
-        with patch.object(server, "get_reddit_client", AsyncMock(return_value=fake_reddit)):
+        with serve(fake_reddit):
             result = await server.fetch_post_details("sub1")
 
         self.assertEqual(len(result["top_comments"]), 25)
@@ -281,13 +249,15 @@ class TestFetchPostDetailsAndLinks(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["comments_truncated"])
         self.assertEqual(result["top_comments"][0]["score"], 100)
         self.assertEqual(result["top_comments"][-1]["score"], 76)
+        self.assertEqual(result["top_comments"][1]["author"], "user_1")
+        self.assertEqual(result["top_comments"][2]["author"], "[deleted]")
         self.assertIn("https://example.com/comment-24", result["extracted_links"])
 
     async def test_extracts_links_from_all_loaded_comments_even_when_comment_limit_set(self):
         sub = self._make_submission(num_loaded=15, num_comments=15)
         fake_reddit = FakeReddit(submissions={"sub1": sub})
 
-        with patch.object(server, "get_reddit_client", AsyncMock(return_value=fake_reddit)):
+        with serve(fake_reddit):
             result = await server.fetch_post_details("sub1", comment_limit=5)
 
         self.assertEqual(len(result["top_comments"]), 5)
@@ -299,10 +269,10 @@ class TestFetchPostDetailsAndLinks(unittest.IsolatedAsyncioTestCase):
         self.assertIn("https://example.com/comment-14", result["extracted_links"])
 
     async def test_marks_comments_truncated_when_reddit_has_unloaded_comments(self):
-        sub = self._make_submission(num_loaded=15, num_comments=120, unreplaced_more=[object()])
+        sub = self._make_submission(num_loaded=15, num_comments=120, more=[make_more()])
         fake_reddit = FakeReddit(submissions={"sub1": sub})
 
-        with patch.object(server, "get_reddit_client", AsyncMock(return_value=fake_reddit)):
+        with serve(fake_reddit):
             result = await server.fetch_post_details("sub1")
 
         self.assertEqual(len(result["top_comments"]), 15)
@@ -312,19 +282,13 @@ class TestFetchPostDetailsAndLinks(unittest.IsolatedAsyncioTestCase):
 
     async def test_cache_key_separates_comment_limit_values(self):
         sub = self._make_submission(num_loaded=15, num_comments=15)
-        call_count = 0
 
-        async def make_client():
-            nonlocal call_count
-            call_count += 1
-            return FakeReddit(submissions={"sub1": sub})
-
-        with patch.object(server, "get_reddit_client", side_effect=make_client):
+        with serve(FakeReddit(submissions={"sub1": sub})) as fake_reddit:
             capped = await server.fetch_post_details("sub1", comment_limit=3)
             full = await server.fetch_post_details("sub1", comment_limit=None)
             full_again = await server.fetch_post_details("sub1", comment_limit=None)
 
-        self.assertEqual(call_count, 2)
+        self.assertEqual(len(fake_reddit.requests), 2)
         self.assertEqual(len(capped["top_comments"]), 3)
         self.assertEqual(len(full["top_comments"]), 15)
         self.assertEqual(full_again, full)
@@ -333,7 +297,7 @@ class TestFetchPostDetailsAndLinks(unittest.IsolatedAsyncioTestCase):
         sub = self._make_submission(num_loaded=5, num_comments=5)
         fake_reddit = FakeReddit(submissions={"sub1": sub})
 
-        with patch.object(server, "get_reddit_client", AsyncMock(return_value=fake_reddit)):
+        with serve(fake_reddit):
             neg_err = await server.fetch_post_details("sub1", comment_limit=-1)
             zero_res = await server.fetch_post_details("sub1", comment_limit=0)
 
@@ -352,21 +316,13 @@ class TestFetchPostDetailsAndLinks(unittest.IsolatedAsyncioTestCase):
             flair="DD",
             selftext="Check https://sec.gov/deep-post",
         )
-        deep_post.comments = FakeCommentForest(
-            [
-                make_comment(
-                    score=100 - i,
-                    body=f"Note {i} https://research.example.com/c{i}",
-                )
-                for i in range(15)
-            ]
-        )
+        comments = [
+            make_comment(score=100 - i, body=f"Note {i} https://research.example.com/c{i}")
+            for i in range(15)
+        ]
         posts.append(deep_post)
 
-        async def make_client():
-            return FakeReddit(posts=posts, submissions={"deep65": deep_post})
-
-        with patch.object(server, "get_reddit_client", side_effect=make_client):
+        with serve(FakeReddit(posts=posts, submissions={"deep65": (deep_post, comments)})):
             detailed = await server.fetch_detailed_wsb_posts(limit=5, comment_limit=3)
             links = await server.get_external_links(limit=5)
 
@@ -385,7 +341,7 @@ class TestFetchPostDetailsAndLinks(unittest.IsolatedAsyncioTestCase):
         sub = self._make_submission(num_loaded=10, num_comments=10)
         fake_reddit = FakeReddit(submissions={"sub1": sub})
 
-        with patch.object(server, "get_reddit_client", AsyncMock(return_value=fake_reddit)):
+        with serve(fake_reddit):
             err = await server.fetch_batch_post_details(["sub1"], comment_limit=-1)
             batch = await server.fetch_batch_post_details(["sub1"], comment_limit=2)
 
@@ -424,25 +380,19 @@ class TestGetTopTrendingTickers(unittest.IsolatedAsyncioTestCase):
             ],
         }
         responses = {
-            "https://apewisdom.io/api/v1.0/filter/wallstreetbets": FakeHTTPResponse(
-                "https://apewisdom.io/api/v1.0/filter/wallstreetbets", json_data=page1
-            ),
-            "https://apewisdom.io/api/v1.0/filter/wallstreetbets/page/2": FakeHTTPResponse(
-                "https://apewisdom.io/api/v1.0/filter/wallstreetbets/page/2", json_data=page2
-            ),
-            "https://apewisdom.io/api/v1.0/filter/wallstreetbets/page/3": FakeHTTPResponse(
-                "https://apewisdom.io/api/v1.0/filter/wallstreetbets/page/3", json_data=page3
-            ),
+            "https://apewisdom.io/api/v1.0/filter/wallstreetbets": page1,
+            "https://apewisdom.io/api/v1.0/filter/wallstreetbets/page/2": page2,
+            "https://apewisdom.io/api/v1.0/filter/wallstreetbets/page/3": page3,
         }
-        client = FakeAsyncClient(lambda url: responses[url])
+        http = FakeHTTP(responses)
 
         with (
-            patch.object(server.httpx2, "AsyncClient", return_value=client),
+            serve(http),
             patch.object(server, "filter_valid_tickers", AsyncMock(side_effect=lambda tickers: list(tickers))),
         ):
             tickers = await server.get_top_trending_tickers(num_stocks=150, filter="wallstreetbets")
 
-        self.assertEqual(client.requested_urls, list(responses.keys()))
+        self.assertEqual(http.requested_urls, list(responses.keys()))
         self.assertEqual(len(tickers), 150)
         self.assertIn("S000", tickers)
         self.assertIn("S149", tickers)
@@ -468,17 +418,13 @@ class TestGetTopTrendingTickers(unittest.IsolatedAsyncioTestCase):
             ],
         }
         responses = {
-            "https://apewisdom.io/api/v1.0/filter/wallstreetbets": FakeHTTPResponse(
-                "https://apewisdom.io/api/v1.0/filter/wallstreetbets", json_data=page1
-            ),
-            "https://apewisdom.io/api/v1.0/filter/wallstreetbets/page/2": FakeHTTPResponse(
-                "https://apewisdom.io/api/v1.0/filter/wallstreetbets/page/2", json_data=page2
-            ),
+            "https://apewisdom.io/api/v1.0/filter/wallstreetbets": page1,
+            "https://apewisdom.io/api/v1.0/filter/wallstreetbets/page/2": page2,
         }
-        client = FakeAsyncClient(lambda url: responses[url])
+        http = FakeHTTP(responses)
 
         with (
-            patch.object(server.httpx2, "AsyncClient", return_value=client),
+            serve(http),
             patch.object(server, "filter_valid_tickers", AsyncMock(side_effect=lambda tickers: list(tickers))),
         ):
             tickers = await server.get_top_trending_tickers(num_stocks=3, filter="wallstreetbets")
@@ -509,18 +455,14 @@ class TestGetTopTrendingTickers(unittest.IsolatedAsyncioTestCase):
             ],
         }
         responses = {
-            "https://apewisdom.io/api/v1.0/filter/all": FakeHTTPResponse(
-                "https://apewisdom.io/api/v1.0/filter/all", json_data=page1
-            ),
-            "https://apewisdom.io/api/v1.0/filter/all/page/2": FakeHTTPResponse(
-                "https://apewisdom.io/api/v1.0/filter/all/page/2", json_data=page2
-            ),
+            "https://apewisdom.io/api/v1.0/filter/all": page1,
+            "https://apewisdom.io/api/v1.0/filter/all/page/2": page2,
         }
-        client = FakeAsyncClient(lambda url: responses[url])
+        http = FakeHTTP(responses)
         valid_us = {"NVDA", "AAPL", "MSFT"}
 
         with (
-            patch.object(server.httpx2, "AsyncClient", return_value=client),
+            serve(http),
             patch.object(
                 server,
                 "filter_valid_tickers",
@@ -539,17 +481,13 @@ class TestGetTopTrendingTickers(unittest.IsolatedAsyncioTestCase):
             "results": [{"ticker": "NVDA", "mentions": 100, "upvotes": 500}],
         }
         responses = {
-            "https://apewisdom.io/api/v1.0/filter/wallstreetbets": FakeHTTPResponse(
-                "https://apewisdom.io/api/v1.0/filter/wallstreetbets", json_data=page1
-            ),
-            "https://apewisdom.io/api/v1.0/filter/wallstreetbets/page/2": FakeHTTPResponse(
-                "https://apewisdom.io/api/v1.0/filter/wallstreetbets/page/2", status_code=503
-            ),
+            "https://apewisdom.io/api/v1.0/filter/wallstreetbets": page1,
+            "https://apewisdom.io/api/v1.0/filter/wallstreetbets/page/2": http_error(503),
         }
-        client = FakeAsyncClient(lambda url: responses[url])
+        http = FakeHTTP(responses)
 
         with (
-            patch.object(server.httpx2, "AsyncClient", return_value=client),
+            serve(http),
             self.assertRaises(ToolError) as ctx,
         ):
             await server.get_top_trending_tickers(num_stocks=20, filter="wallstreetbets")
@@ -564,19 +502,14 @@ class TestGetTopTrendingTickers(unittest.IsolatedAsyncioTestCase):
             "current_page": 1,
             "results": [{"ticker": "NVDA", "mentions": 100, "upvotes": 500}],
         }
-        req = httpx2.Request("GET", "https://apewisdom.io/api/v1.0/filter/wallstreetbets/page/2")
         responses = {
-            "https://apewisdom.io/api/v1.0/filter/wallstreetbets": FakeHTTPResponse(
-                "https://apewisdom.io/api/v1.0/filter/wallstreetbets", json_data=page1
-            ),
-            "https://apewisdom.io/api/v1.0/filter/wallstreetbets/page/2": httpx2.ConnectError(
-                "timeout", request=req
-            ),
+            "https://apewisdom.io/api/v1.0/filter/wallstreetbets": page1,
+            "https://apewisdom.io/api/v1.0/filter/wallstreetbets/page/2": URLError("timed out"),
         }
-        client = FakeAsyncClient(lambda url: responses[url])
+        http = FakeHTTP(responses)
 
         with (
-            patch.object(server.httpx2, "AsyncClient", return_value=client),
+            serve(http),
             self.assertRaises(ToolError) as ctx,
         ):
             await server.get_top_trending_tickers(num_stocks=20, filter="wallstreetbets")
@@ -603,17 +536,13 @@ class TestGetTopTrendingTickers(unittest.IsolatedAsyncioTestCase):
             ],
         }
         responses = {
-            "https://apewisdom.io/api/v1.0/filter/wallstreetbets": FakeHTTPResponse(
-                "https://apewisdom.io/api/v1.0/filter/wallstreetbets", json_data=page1
-            ),
-            "https://apewisdom.io/api/v1.0/filter/wallstreetbets/page/2": FakeHTTPResponse(
-                "https://apewisdom.io/api/v1.0/filter/wallstreetbets/page/2", json_data=page2
-            ),
+            "https://apewisdom.io/api/v1.0/filter/wallstreetbets": page1,
+            "https://apewisdom.io/api/v1.0/filter/wallstreetbets/page/2": page2,
         }
-        client = FakeAsyncClient(lambda url: responses[url])
+        http = FakeHTTP(responses)
 
         with (
-            patch.object(server.httpx2, "AsyncClient", return_value=client),
+            serve(http),
             patch.object(server, "filter_valid_tickers", AsyncMock(side_effect=lambda tickers: list(tickers))),
         ):
             tickers = await server.get_top_trending_tickers(num_stocks=3, filter="wallstreetbets")
@@ -621,20 +550,305 @@ class TestGetTopTrendingTickers(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tickers, ["AAPL", "MSFT", "NVDA"])
 
     async def test_fails_visibly_on_malformed_pagination_or_invalid_args(self):
-        bad_pages_resp = FakeHTTPResponse(
-            "https://apewisdom.io/api/v1.0/filter/wallstreetbets",
-            json_data={"pages": "two", "results": []},
-        )
-        client = FakeAsyncClient(lambda url: bad_pages_resp)
+        http = FakeHTTP({
+            "https://apewisdom.io/api/v1.0/filter/wallstreetbets": {"pages": "two", "results": []}
+        })
 
         with (
-            patch.object(server.httpx2, "AsyncClient", return_value=client),
+            serve(http),
             self.assertRaises(ToolError),
         ):
             await server.get_top_trending_tickers(num_stocks=10, filter="wallstreetbets")
 
         with self.assertRaises(ToolError):
             await server.get_top_trending_tickers(num_stocks=0)
+
+    async def test_fails_visibly_on_unparseable_page_and_escapes_filter(self):
+        http = FakeHTTP({"https://apewisdom.io/api/v1.0/filter/a%20b%3F": b"<html>"})
+
+        with serve(http), self.assertRaises(ToolError) as ctx:
+            await server.get_top_trending_tickers(filter="a b?")
+
+        self.assertIn("Failed to parse ApeWisdom page 1 for filter 'a b?'", str(ctx.exception))
+
+
+class TestHTTPFetch(unittest.TestCase):
+    """Exercises http_fetch over a real loopback connection."""
+
+    class Handler(BaseHTTPRequestHandler):
+        def respond(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            self.server.received.append((self.command, self.path, self.headers, body))
+            status, headers, payload = self.server.routes[self.path]
+            self.send_response(status)
+            for name, value in headers.items():
+                self.send_header(name, value)
+            self.end_headers()
+            self.wfile.write(payload)
+
+        do_GET = do_POST = respond
+
+        def log_message(self, *args):
+            pass
+
+    def setUp(self):
+        self.http = ThreadingHTTPServer(("127.0.0.1", 0), self.Handler)
+        self.http.routes = {}
+        self.http.received = []
+        self.base_url = f"http://127.0.0.1:{self.http.server_port}"
+        thread = threading.Thread(target=self.http.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(self.http.server_close)
+        self.addCleanup(self.http.shutdown)
+
+    def test_get_returns_body_and_case_insensitive_headers(self):
+        self.http.routes["/ok"] = (200, {"X-Ratelimit-Remaining": "42"}, b"hello")
+
+        body, headers = server.http_fetch(f"{self.base_url}/ok", {"Authorization": "Bearer t"})
+
+        self.assertEqual(body, b"hello")
+        self.assertEqual(headers.get("x-ratelimit-remaining"), "42")
+        method, _, sent, _ = self.http.received[0]
+        self.assertEqual(method, "GET")
+        self.assertEqual(sent["User-Agent"], server.USER_AGENT)
+        self.assertEqual(sent["Authorization"], "Bearer t")
+
+    def test_data_is_sent_as_a_form_post(self):
+        self.http.routes["/token"] = (200, {}, b"{}")
+
+        server.http_fetch(f"{self.base_url}/token", data=b"grant_type=client_credentials")
+
+        method, _, sent, body = self.http.received[0]
+        self.assertEqual(method, "POST")
+        self.assertEqual(sent["Content-Type"], "application/x-www-form-urlencoded")
+        self.assertEqual(body, b"grant_type=client_credentials")
+
+    def test_error_status_raises_http_error(self):
+        self.http.routes["/down"] = (503, {}, b"unavailable")
+
+        with self.assertRaises(HTTPError) as ctx:
+            server.http_fetch(f"{self.base_url}/down")
+
+        self.assertEqual(ctx.exception.code, 503)
+
+    def test_redirects_are_not_followed(self):
+        self.http.routes["/old"] = (302, {"Location": f"{self.base_url}/new"}, b"")
+        self.http.routes["/new"] = (200, {}, b"moved")
+
+        with self.assertRaises(HTTPError) as ctx:
+            server.http_fetch(f"{self.base_url}/old", {"Authorization": "Bearer t"})
+
+        self.assertEqual(ctx.exception.code, 302)
+        self.assertEqual([path for _, path, _, _ in self.http.received], ["/old"])
+
+    def test_cut_off_response_raises_url_error(self):
+        self.http.routes["/short"] = (200, {"Content-Length": "100"}, b"partial")
+
+        with self.assertRaises(URLError):
+            server.http_fetch(f"{self.base_url}/short")
+
+    def test_refused_connection_is_transient(self):
+        with ThreadingHTTPServer(("127.0.0.1", 0), self.Handler) as unused:
+            port = unused.server_port
+
+        with self.assertRaises(OSError) as ctx:
+            server.http_fetch(f"http://127.0.0.1:{port}/")
+
+        self.assertTrue(server.is_transient(ctx.exception))
+
+
+class TestFlattenComments(unittest.TestCase):
+    def test_flattens_nested_replies_breadth_first(self):
+        tree = [
+            make_comment(1, "a", replies=[make_comment(1, "a1", replies=[make_comment(1, "a1x")]), make_comment(1, "a2")]),
+            make_comment(1, "b", replies=[make_comment(1, "b1")]),
+        ]
+
+        comments, has_more = server.flatten_comments(tree)
+
+        self.assertEqual([c["body"] for c in comments], ["a", "b", "a1", "a2", "b1", "a1x"])
+        self.assertFalse(has_more)
+
+    def test_detects_more_stubs_at_any_depth_without_counting_them(self):
+        # A "continue this thread" link is a more stub with a count of 0
+        nested = [make_comment(1, "a", replies=[make_comment(1, "a1", replies=[make_more(count=0)])])]
+
+        for tree, loaded in ((nested, 2), ([make_comment(1, "a"), make_more()], 1), ([make_more()], 0)):
+            comments, has_more = server.flatten_comments(tree)
+            self.assertEqual(len(comments), loaded)
+            self.assertTrue(has_more)
+
+    def test_empty_tree(self):
+        self.assertEqual(server.flatten_comments([]), ([], False))
+
+
+class TestRedditClient(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        server.CACHE.clear()
+        self.client = server.RedditClient("id", "secret")
+        sleep_patch = patch.object(server.asyncio, "sleep", AsyncMock())
+        self.sleep = sleep_patch.start()
+        self.addCleanup(sleep_patch.stop)
+
+    async def test_token_request_uses_client_credentials_grant(self):
+        calls = []
+
+        def fetch(*args):
+            calls.append(args)
+            return b'{"access_token": "abc"}', {}
+
+        with patch.object(server, "http_fetch", fetch):
+            token = await self.client._fetch_token()
+
+        self.assertEqual(token, "abc")
+        [(url, headers, data)] = calls
+        self.assertEqual(url, "https://www.reddit.com/api/v1/access_token")
+        self.assertEqual(headers, {"Authorization": "Basic " + base64.b64encode(b"id:secret").decode()})
+        self.assertEqual(data, b"grant_type=client_credentials")
+
+    async def test_token_is_reused_across_pages_and_cursor_is_forwarded(self):
+        posts = [make_post(f"p{i}") for i in range(250)]
+
+        with serve(FakeReddit(posts=posts)) as fake_reddit:
+            hot_posts, truncated = await self.client.hot_posts(None)
+
+        self.assertEqual([p["id"] for p in hot_posts], [p["id"] for p in posts])
+        self.assertFalse(truncated)
+        self.assertEqual(fake_reddit.token_requests, 1)
+        self.assertEqual(
+            fake_reddit.requests,
+            [
+                (HOT_PATH, {"limit": "100", "raw_json": "1"}),
+                (HOT_PATH, {"limit": "100", "raw_json": "1", "after": "100"}),
+                (HOT_PATH, {"limit": "100", "raw_json": "1", "after": "200"}),
+            ],
+        )
+        self.sleep.assert_not_awaited()
+
+    async def test_hot_posts_truncation_at_page_boundaries(self):
+        # (posts available, limit) -> (posts returned, truncated)
+        cases = {
+            (180, 150): (150, True),  # Limit falls inside the last page
+            (200, 100): (100, True),  # Limit falls on a page end, with another page after it
+            (100, 100): (100, False),  # Limit falls on the end of the listing
+            (0, 10): (0, False),
+        }
+        for (available, limit), expected in cases.items():
+            with self.subTest(available=available, limit=limit):
+                client = server.RedditClient("id", "secret")
+                with serve(FakeReddit(posts=[make_post(f"p{i}") for i in range(available)])):
+                    hot_posts, truncated = await client.hot_posts(limit)
+                self.assertEqual((len(hot_posts), truncated), expected)
+
+    async def test_hot_posts_stops_when_cursor_repeats(self):
+        page = listing([{"kind": "t3", "data": make_post("p")}], after="same")
+
+        with patch.object(self.client, "_get", AsyncMock(return_value=page)) as get:
+            hot_posts, truncated = await self.client.hot_posts(None)
+
+        self.assertEqual(get.await_count, 2)
+        self.assertEqual(len(hot_posts), 2)
+        self.assertFalse(truncated)
+
+    async def test_post_with_comments_requests_full_tree_and_escapes_post_id(self):
+        with serve(FakeReddit(submissions={"a%2F..%3Fb": (make_post("x"), [make_comment(1, "hi")])})) as fake_reddit:
+            post, comments, has_more = await self.client.post_with_comments("a/..?b")
+
+        self.assertEqual((post["id"], len(comments), has_more), ("x", 1, False))
+        self.assertEqual(
+            fake_reddit.requests,
+            [("/comments/a%2F..%3Fb.json", {"limit": "2048", "sort": "confidence", "raw_json": "1"})],
+        )
+
+    async def test_retries_transient_failures_then_succeeds(self):
+        fake_reddit = FakeReddit(posts=[make_post("p")])
+        fake_reddit.failures = [http_error(503), ConnectionResetError("reset")]
+
+        with serve(fake_reddit):
+            hot_posts, _ = await self.client.hot_posts(None)
+
+        self.assertEqual(len(hot_posts), 1)
+        self.assertEqual(len(fake_reddit.requests), 3)
+        first, second = (call.args[0] for call in self.sleep.await_args_list)
+        self.assertTrue(0 <= first <= 2 <= second <= 4)
+
+    async def test_gives_up_after_three_attempts(self):
+        fake_reddit = FakeReddit()
+        fake_reddit.failures = [http_error(502)] * 5
+
+        with serve(fake_reddit), self.assertRaises(HTTPError):
+            await self.client.hot_posts(None)
+
+        self.assertEqual(len(fake_reddit.requests), 3)
+
+    async def test_does_not_retry_permanent_failures(self):
+        for failure in (http_error(403), http_error(404), http_error(429), TimeoutError("timed out")):
+            with self.subTest(failure=failure):
+                fake_reddit = FakeReddit()
+                fake_reddit.failures = [failure]
+                client = server.RedditClient("id", "secret")
+
+                with serve(fake_reddit), self.assertRaises(type(failure)):
+                    await client.hot_posts(None)
+
+                self.assertEqual(len(fake_reddit.requests), 1)
+
+    async def test_rejected_token_is_replaced(self):
+        fake_reddit = FakeReddit(posts=[make_post("p")])
+        fake_reddit.failures = [http_error(401)]
+
+        with serve(fake_reddit):
+            hot_posts, _ = await self.client.hot_posts(None)
+
+        self.assertEqual(len(hot_posts), 1)
+        self.assertEqual(fake_reddit.token_requests, 2)
+
+    async def test_waits_for_exhausted_rate_limit_before_next_request(self):
+        fake_reddit = FakeReddit(posts=[make_post(f"p{i}") for i in range(150)])
+        fake_reddit.headers = {"x-ratelimit-remaining": "0.0", "x-ratelimit-reset": "30"}
+
+        with serve(fake_reddit):
+            await self.client.hot_posts(None)
+
+        [wait] = self.sleep.await_args_list  # Not after the last page
+        self.assertAlmostEqual(wait.args[0], 30, delta=1)
+
+    async def test_tools_report_bad_or_missing_credentials(self):
+        token_url = server.REDDIT_TOKEN_URL
+        http = FakeHTTP({token_url: http_error(401, reason="Unauthorized")})
+        with serve(http):
+            rejected = await server.find_top_posts()
+        self.assertEqual(rejected, {"error": "Failed to fetch posts: HTTP Error 401: Unauthorized"})
+        self.assertEqual(http.requested_urls, [token_url])
+
+        with serve(FakeHTTP({token_url: {"error": "unsupported_grant_type"}})):
+            oauth_error = await server.fetch_post_details("p")
+        self.assertIn("unsupported_grant_type", oauth_error["error"])
+
+        with serve(FakeHTTP({})), patch.dict("os.environ", {"REDDIT_CLIENT_SECRET": ""}):
+            missing = await server.find_top_posts()
+        self.assertEqual(missing, {"error": "Unable to connect to Reddit API. Check your credentials."})
+
+
+class TestFilterValidTickers(unittest.IsolatedAsyncioTestCase):
+    async def test_keeps_listed_symbols_and_skips_header_and_footer(self):
+        nasdaq_url, other_url = server.NASDAQ_LIST_URLS
+        responses = {
+            nasdaq_url: b"Symbol|Security Name\r\nNVDA|NVIDIA\r\nFile Creation Time: 1|\r\n",
+            other_url: b"ACT Symbol|Security Name\r\nGME|GameStop\r\nFile Creation Time: 1|\r\n",
+        }
+
+        with serve(FakeHTTP(responses)):
+            tickers = await server.filter_valid_tickers(["nvda", "GME", "BTC.X", "Symbol", "NVDA"])
+
+        self.assertEqual(sorted(tickers), ["GME", "NVDA"])
+
+    async def test_returns_all_tickers_when_lists_are_unavailable(self):
+        for failure in (http_error(500), URLError("down")):
+            with self.subTest(failure=failure), serve(FakeHTTP(dict.fromkeys(server.NASDAQ_LIST_URLS, failure))):
+                tickers = await server.filter_valid_tickers(["nvda", "BTC.X"])
+            self.assertEqual(sorted(tickers), ["BTC.X", "NVDA"])
 
 
 class TestMCPToolRegistration(unittest.IsolatedAsyncioTestCase):
