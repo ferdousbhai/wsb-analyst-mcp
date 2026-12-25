@@ -12,7 +12,10 @@ A Model Context Protocol (MCP) server for reading WallStreetBets posts, comments
 
 ## Trading options?
 
-[spicytrade](https://spicy.trade) reads the WallStreetBets hot page every morning before the open, researches the names against live options data, and publishes a daily options brief. It also serves quotes, IV rank and percentile, term structure and a catalyst calendar, as a hosted MCP server.
+**[spicy.trade](https://spicy.trade)** reads the WallStreetBets hot page every morning before the open, checks the names against live options data, and publishes a daily options brief. It also serves live quotes, IV rank, Greeks, catalysts, and 1-click tastytrade OAuth for Claude and Gemini (web and mobile).
+
+- **1-click tastytrade on Claude / Gemini:** connect `https://spicy.trade/mcp/tastytrade`.
+- **Public market data & daily brief (no account needed):**
 
 ```bash
 claude mcp add --transport http spicytrade https://spicy.trade/mcp
@@ -20,7 +23,7 @@ codex mcp add spicytrade --url https://spicy.trade/mcp
 agy mcp add spicytrade https://spicy.trade/mcp
 ```
 
-Any MCP client that speaks Streamable HTTP can use the same address. The public tier needs no account and no install; for guarded brokerage access through your own keyring, see [spicy.trade/connect](https://spicy.trade/connect). Nothing it returns, the brief included, is investment advice.
+Free covers public data and 1 read-only brokerage account. [SpicyTrade Pro](https://spicy.trade/pricing) (`$10/mo` or `$99/yr`, 14-day free trial) adds multi-account / multi-broker MCP and guarded defined-risk order execution. Local CLI setup: [spicy.trade/connect](https://spicy.trade/connect). Nothing it returns is investment advice.
 
 ## Features
 
