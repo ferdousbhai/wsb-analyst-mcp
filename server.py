@@ -7,26 +7,41 @@ import os
 import random
 import re
 import ssl
+import sys
 import time
 from collections import deque
 from collections.abc import Mapping, Sequence
 from http.client import HTTPException
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(level=logging.INFO, stream=sys.stderr)
 logger = logging.getLogger(__name__)
 
 CACHE_TTL = 300  # Cache time-to-live in seconds (5 minutes)
 CACHE: dict[str, tuple[float, dict]] = {}  # key -> (expiry, value)
 DEFAULT_EXCLUDED_FLAIRS = ("Meme", "Shitpost", "Gain", "Loss")
+EXCLUDED_LINK_DOMAINS = (
+    "reddit.com",
+    "redd.it",
+    "imgur.com",
+    "gfycat.com",
+    "redgifs.com",
+    "giphy.com",
+    "imgflip.com",
+    "youtu.be",
+    "discord.gg",
+)
 
-USER_AGENT = "WSBAnalyzer/1.0 MCP"
+USER_AGENT = "wsb-analyst-mcp/0.1.1 (MCP server; +https://github.com/ferdousbhai/wsb-analyst-mcp)"
 HTTP_TIMEOUT = 16  # Seconds allowed per socket operation
+MAX_RATELIMIT_WAIT = 600.0  # Reddit rate-limit window is 10 minutes
+POST_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,20}$")
+TOOL_ERROR_TYPES = (OSError, ValueError, RuntimeError, KeyError, IndexError, TypeError)
 RETRY_STATUSES = {408, 500, 502, 503, 504, 520, 522}
 NASDAQ_LIST_URLS = (
     "https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt",
@@ -105,6 +120,16 @@ def flatten_comments(children: list[dict]) -> tuple[list[dict], bool]:
             queue.extend(comment["replies"]["data"]["children"])
     return comments, has_more
 
+def _parse_float_header(headers: Mapping[str, str], name: str, default: float) -> float:
+    raw = headers.get(name)
+    if raw is None:
+        return default
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return default
+
+
 class RedditClient:
     """Read-only Reddit API client using the OAuth2 client_credentials grant."""
 
@@ -122,9 +147,14 @@ class RedditClient:
             urlencode({"grant_type": "client_credentials"}).encode(),
         )
         payload = json.loads(body)
+        if not isinstance(payload, dict):
+            raise TypeError("Reddit OAuth2 response was not a JSON object")
         if "error" in payload:  # Reddit reports some OAuth2 errors with HTTP 200
             raise RuntimeError(f"Reddit OAuth2 error: {payload['error']}")
-        return payload["access_token"]
+        token = payload.get("access_token")
+        if not isinstance(token, str) or not token:
+            raise RuntimeError("Reddit OAuth2 response missing access_token")
+        return token
 
     async def _get(self, path: str, params: dict):
         """GET a Reddit API path as JSON, retrying transient failures and rejected tokens."""
@@ -151,8 +181,9 @@ class RedditClient:
                 logger.warning(f"Retrying Reddit request for {path}: {e}")
                 await asyncio.sleep(2 * (attempt + random.random()))
 
-        if float(headers.get("x-ratelimit-remaining", 1)) < 1:
-            self._resume_at = time.monotonic() + float(headers.get("x-ratelimit-reset", 1))
+        if _parse_float_header(headers, "x-ratelimit-remaining", 1.0) < 1:
+            reset = _parse_float_header(headers, "x-ratelimit-reset", 1.0)
+            self._resume_at = time.monotonic() + min(max(reset, 0.0), MAX_RATELIMIT_WAIT)
         return json.loads(body)
 
     async def hot_posts(self, limit: int | None) -> tuple[list[dict], bool]:
@@ -175,7 +206,10 @@ class RedditClient:
         post_listing, comment_listing = await self._get(
             f"comments/{quote(post_id, safe='')}.json", {"limit": 2048, "sort": "confidence"}
         )
-        post = post_listing["data"]["children"][0]["data"]
+        children = post_listing["data"]["children"]
+        if not children:
+            raise ValueError(f"Reddit post '{post_id}' not found")
+        post = children[0]["data"]
         return post, *flatten_comments(comment_listing["data"]["children"])
 
 def get_reddit_client() -> RedditClient | None:
@@ -189,23 +223,25 @@ def get_reddit_client() -> RedditClient | None:
     return RedditClient(client_id, client_secret)
 
 def is_valid_external_link(url: str) -> bool:
-    excluded_domains = [
-        "reddit.com", "redd.it", "imgur.com", "gfycat.com",
-        "redgifs.com", "giphy.com", "imgflip.com",
-        "youtu.be", "discord.gg",
-    ]
-    return not any(domain in url for domain in excluded_domains)
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return False
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return False
+    return not any(
+        host == domain or host.endswith(f".{domain}")
+        for domain in EXCLUDED_LINK_DOMAINS
+    )
 
-def extract_valid_links(text: str) -> list[str]:
+def extract_valid_links(text: str | None) -> list[str]:
     if not text:
         return []
-    url_pattern = re.compile(
-        r'https?://(?!(?:www\.)?reddit\.com|(?:www\.)?i\.redd\.it|(?:www\.)?v\.redd\.it|(?:www\.)?imgur\.com|'
-        r'(?:www\.)?preview\.redd\.it|(?:www\.)?sh\.reddit\.com|[^.]*\.reddit\.com)'
-        r'[^\s)\]}"\']+',
-        re.IGNORECASE
-    )
-    links = url_pattern.findall(text)
+    url_pattern = re.compile(r'https?://[^\s)\]}"\']+', re.IGNORECASE)
+    links = [match.rstrip(".,;:!?") for match in url_pattern.findall(text)]
     return [link for link in links if is_valid_external_link(link)]
 
 async def filter_valid_tickers(tickers: list[str]) -> list[str]:
@@ -242,7 +278,7 @@ async def find_top_posts(
     limit: int = 10,
     excluded_flairs: Sequence[str] = DEFAULT_EXCLUDED_FLAIRS,
     scan_limit: int | None = None,
-    ctx: Context = None,
+    ctx: Context | None = None,
 ) -> dict:
     """
     Fetch and filter hot WSB posts based on criteria. Caches results for 5 minutes.
@@ -326,7 +362,7 @@ async def find_top_posts(
         cache_put(cache_key, result)
 
         return result
-    except Exception as e:
+    except TOOL_ERROR_TYPES as e:
         logger.error(f"Error in find_top_posts: {e}")
         return {"error": f"Failed to fetch posts: {e}"}
 
@@ -334,7 +370,7 @@ async def find_top_posts(
 async def fetch_post_details(
     post_id: str,
     comment_limit: int | None = None,
-    ctx: Context = None,
+    ctx: Context | None = None,
 ) -> dict:
     """
     Fetch detailed information about a specific WSB post, its comments, and external links. Caches results for 5 minutes.
@@ -351,6 +387,9 @@ async def fetch_post_details(
     """
     if not post_id or not post_id.strip():
         return {"error": "post_id is required"}
+    post_id = post_id.strip()
+    if not POST_ID_PATTERN.fullmatch(post_id):
+        return {"error": "post_id must contain only letters, digits, underscores, or hyphens"}
     if comment_limit is not None and comment_limit < 0:
         return {"error": "comment_limit must be non-negative"}
 
@@ -424,7 +463,7 @@ async def fetch_post_details(
             await ctx.report_progress(3, 3)
 
         return result
-    except Exception as e:
+    except TOOL_ERROR_TYPES as e:
         logger.error(f"Error in fetch_post_details: {e}")
         return {"error": f"Failed to fetch post details: {e}"}
 
@@ -432,7 +471,7 @@ async def fetch_post_details(
 async def fetch_batch_post_details(
     post_ids: list[str],
     comment_limit: int | None = None,
-    ctx: Context = None,
+    ctx: Context | None = None,
 ) -> dict:
     """
     Fetch details for multiple posts efficiently.
@@ -475,7 +514,7 @@ async def fetch_detailed_wsb_posts(
     excluded_flairs: Sequence[str] = DEFAULT_EXCLUDED_FLAIRS,
     scan_limit: int | None = None,
     comment_limit: int | None = None,
-    ctx: Context = None,
+    ctx: Context | None = None,
 ) -> dict:
     """
     Fetch and filter WSB posts, then get detailed information including comments and links for each.
@@ -577,7 +616,12 @@ async def get_top_trending_tickers(num_stocks: int = 20, filter: str = "wallstre
     """
     if num_stocks < 1:
         raise ToolError("num_stocks must be at least 1")
-    if not filter or not filter.strip() or "/" in filter:
+    if (
+        not filter
+        or not filter.strip()
+        or filter.strip() in {".", ".."}
+        or any(ch in filter for ch in ("/", "\\", "\r", "\n", "\0"))
+    ):
         raise ToolError("filter must be a non-empty ApeWisdom filter name")
 
     api_url = f"https://apewisdom.io/api/v1.0/filter/{quote(filter, safe='')}"
@@ -649,7 +693,7 @@ async def get_external_links(
     limit: int = 10,
     excluded_flairs: Sequence[str] = DEFAULT_EXCLUDED_FLAIRS,
     scan_limit: int | None = None,
-    ctx: Context = None,
+    ctx: Context | None = None,
 ) -> dict:
     """
     Get all external links from top WSB posts and all of their loaded comments.

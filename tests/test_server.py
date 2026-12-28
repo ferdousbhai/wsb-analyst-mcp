@@ -3,7 +3,9 @@ import json
 import threading
 import unittest
 from contextlib import contextmanager
+from email.message import Message
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
 from unittest.mock import AsyncMock, patch
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
@@ -61,7 +63,7 @@ def make_more(count: int = 5):
 
 
 def http_error(status: int, reason: str = "Error"):
-    error = HTTPError("https://example.com", status, reason, {}, None)
+    error = HTTPError("https://example.com", status, reason, Message(), None)
     error.close()
     return error
 
@@ -82,6 +84,7 @@ class FakeReddit:
             self.token_requests += 1
             return json.dumps({"access_token": f"token{self.token_requests}"}).encode(), {}
 
+        assert headers is not None
         assert headers["Authorization"] == f"Bearer token{self.token_requests}"
         parts = urlsplit(url)
         params = {key: values[0] for key, values in parse_qs(parts.query).items()}
@@ -572,11 +575,19 @@ class TestGetTopTrendingTickers(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Failed to parse ApeWisdom page 1 for filter 'a b?'", str(ctx.exception))
 
 
+class _LoopbackHTTPServer(ThreadingHTTPServer):
+    routes: dict[str, tuple[int, dict[str, str], bytes]]
+    received: list[tuple[str, str, Any, bytes]]
+
+
 class TestHTTPFetch(unittest.TestCase):
     """Exercises http_fetch over a real loopback connection."""
 
+    server_type = _LoopbackHTTPServer
+
     class Handler(BaseHTTPRequestHandler):
         def respond(self):
+            assert isinstance(self.server, _LoopbackHTTPServer)
             body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
             self.server.received.append((self.command, self.path, self.headers, body))
             status, headers, payload = self.server.routes[self.path]
@@ -588,11 +599,11 @@ class TestHTTPFetch(unittest.TestCase):
 
         do_GET = do_POST = respond
 
-        def log_message(self, *args):
+        def log_message(self, format: str, *args: object) -> None:
             pass
 
     def setUp(self):
-        self.http = ThreadingHTTPServer(("127.0.0.1", 0), self.Handler)
+        self.http = self.server_type(("127.0.0.1", 0), self.Handler)
         self.http.routes = {}
         self.http.received = []
         self.base_url = f"http://127.0.0.1:{self.http.server_port}"
@@ -869,6 +880,83 @@ class TestMCPToolRegistration(unittest.IsolatedAsyncioTestCase):
             self.fail(f"Expected deliberate ToolError, got UnexpectedToolError: {exc}")
         except ToolError as exc:
             self.assertIn("num_stocks", str(exc))
+
+
+class TestSecurityAndValidation(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        server.CACHE.clear()
+
+    def test_is_valid_external_link_matches_hostname_and_scheme(self):
+        self.assertTrue(server.is_valid_external_link("https://www.reuters.com/tech/reddit.com-ipo"))
+        self.assertTrue(server.is_valid_external_link("https://myreddit.com/research"))
+        self.assertFalse(server.is_valid_external_link("https://WWW.REDDIT.COM/r/wallstreetbets"))
+        self.assertFalse(server.is_valid_external_link("https://old.reddit.com/r/wallstreetbets"))
+        self.assertFalse(server.is_valid_external_link("https://i.redd.it/abc.png"))
+        self.assertFalse(server.is_valid_external_link("javascript:alert(1)"))
+        self.assertFalse(server.is_valid_external_link("file:///etc/passwd"))
+
+    def test_extract_valid_links_handles_none_and_trailing_punctuation(self):
+        self.assertEqual(server.extract_valid_links(None), [])
+        links = server.extract_valid_links(
+            "See https://sec.gov/filing. Also https://www.reddit.com/r/wsb and https://example.com/a, done!"
+        )
+        self.assertEqual(links, ["https://sec.gov/filing", "https://example.com/a"])
+
+    async def test_rate_limit_headers_tolerate_malformed_and_clamp_reset(self):
+        client = server.RedditClient("id", "secret")
+        sleep = AsyncMock()
+        fake = FakeReddit(posts=[make_post(f"p{i}") for i in range(150)])
+        fake.headers = {"x-ratelimit-remaining": "not-a-number", "x-ratelimit-reset": "bad"}
+        with serve(fake), patch.object(server.asyncio, "sleep", sleep):
+            await client.hot_posts(None)
+        sleep.assert_not_awaited()
+
+        client2 = server.RedditClient("id", "secret")
+        sleep2 = AsyncMock()
+        fake2 = FakeReddit(posts=[make_post(f"p{i}") for i in range(150)])
+        fake2.headers = {"x-ratelimit-remaining": "0", "x-ratelimit-reset": "999999"}
+        with serve(fake2), patch.object(server.asyncio, "sleep", sleep2):
+            await client2.hot_posts(None)
+        [wait] = sleep2.await_args_list
+        self.assertLessEqual(wait.args[0], server.MAX_RATELIMIT_WAIT)
+
+    async def test_rejects_invalid_post_id_and_apewisdom_traversal_filters(self):
+        with serve(FakeReddit()) as fake:
+            bad_post = await server.fetch_post_details("../secret")
+        self.assertIn("error", bad_post)
+        self.assertEqual(fake.token_requests, 0)
+
+        for bad_filter in ("..", ".", "foo\\bar", "wall\nstreet"):
+            with self.subTest(bad_filter=bad_filter), self.assertRaises(ToolError):
+                await server.get_top_trending_tickers(filter=bad_filter)
+
+    async def test_missing_post_returns_clean_error_and_never_leaks_secrets(self):
+        secret = "super-secret-reddit-token-value"
+        cid = "super-secret-client-id"
+        creds = {"REDDIT_CLIENT_ID": cid, "REDDIT_CLIENT_SECRET": secret}
+
+        def missing_token_http(url, headers=None, data=None):
+            return b"{}", {}
+
+        with (
+            patch.dict("os.environ", creds),
+            patch.object(server, "http_fetch", missing_token_http),
+            self.assertLogs("server", level="ERROR") as logs,
+        ):
+            result = await server.find_top_posts()
+        self.assertIn("error", result)
+        combined = json.dumps(result) + "\n".join(logs.output)
+        self.assertNotIn(secret, combined)
+        self.assertNotIn(cid, combined)
+
+        def empty_post_http(url, headers=None, data=None):
+            if url == server.REDDIT_TOKEN_URL:
+                return b'{"access_token": "tok"}', {}
+            return json.dumps([listing([]), listing([])]).encode(), {}
+
+        with patch.dict("os.environ", creds), patch.object(server, "http_fetch", empty_post_http):
+            not_found = await server.fetch_post_details(" missing123 ")
+        self.assertIn("not found", not_found["error"])
 
 
 if __name__ == "__main__":

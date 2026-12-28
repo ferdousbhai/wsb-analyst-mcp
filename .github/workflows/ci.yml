@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Sync dependencies
+        run: uv sync --frozen
+      - name: Compile check, unit tests, lint, and type check
+        run: |
+          uv run python -m py_compile server.py tests/test_server.py
+          uv run python -m unittest discover -s tests -v
+          uvx ruff check server.py tests/test_server.py
+          uvx ty check --python .venv/bin/python server.py tests/test_server.py
