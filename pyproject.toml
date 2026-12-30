@@ -9,7 +9,7 @@ authors = [
     {name = "Ferdous", email = "ferdous@hey.com"},
 ]
 dependencies = [
-    "mcp>=2.3.0",
+    "mcp>=2.4.1",
 ]
 classifiers = [
     "License :: OSI Approved :: MIT License",
