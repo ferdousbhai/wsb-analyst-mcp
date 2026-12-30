@@ -12,10 +12,10 @@ A Model Context Protocol (MCP) server for reading WallStreetBets posts, comments
 
 ## Trading options?
 
-**[spicy.trade](https://spicy.trade)** reads the WallStreetBets hot page every morning before the open, checks the names against live options data, and publishes a daily options brief. It also serves live quotes, IV rank, Greeks, catalysts, and 1-click tastytrade OAuth for Claude and Gemini (web and mobile).
+**[spicy.trade](https://spicy.trade)** reads the WallStreetBets hot page every morning before the open, checks the names against live options data, and publishes a daily options brief. It also has catalysts and SEC filings, and, through your own tastytrade login, live quotes, IV rank, Greeks and guarded orders in Claude and Gemini (web and mobile).
 
 - **1-click tastytrade on Claude / Gemini:** connect `https://spicy.trade/mcp/tastytrade`.
-- **Public market data & daily brief (no account needed):**
+- **Public research and daily brief, no account needed:**
 
 ```bash
 claude mcp add --transport http spicytrade https://spicy.trade/mcp
@@ -23,7 +23,7 @@ codex mcp add spicytrade --url https://spicy.trade/mcp
 agy mcp add spicytrade https://spicy.trade/mcp
 ```
 
-Free covers public data and 1 read-only brokerage account. [SpicyTrade Pro](https://spicy.trade/pricing) (`$10/mo` or `$99/yr`, 14-day free trial) adds multi-account / multi-broker MCP and guarded defined-risk order execution. Local CLI setup: [spicy.trade/connect](https://spicy.trade/connect). Nothing it returns is investment advice.
+Free covers research with no account and, on your own tastytrade login, live quotes, chains, Greeks and guarded defined-risk orders for 1 brokerage account. [SpicyTrade Pro](https://spicy.trade/pricing) (`$10/mo` or `$99/yr`, 14-day free trial) emails you when something happens to a position you hold (a new SEC filing, a catalyst, a date you set, expiry), beside your own reason for holding it. It also adds multi-account and multi-broker access. Local CLI setup: [spicy.trade/connect](https://spicy.trade/connect). Nothing it returns is investment advice.
 
 ## Features
 
