@@ -12,9 +12,9 @@ A Model Context Protocol (MCP) server for reading WallStreetBets posts, comments
 
 ## Trading options?
 
-**[spicy.trade](https://spicy.trade)** reads the WallStreetBets hot page every morning before the open, checks the names against live options data, and publishes a daily options brief. It also has catalysts and SEC filings, and, through your own tastytrade login, live quotes, IV rank, Greeks and guarded orders in Claude and Gemini (web and mobile).
+**[spicy.trade](https://spicy.trade)** reads the WallStreetBets hot page every morning before the open, checks the names against live options data, and publishes a daily options brief. It also has catalysts and SEC filings, plus (on Pro with your own tastytrade login) live quotes, IV rank, Greeks, and guarded orders in Claude, ChatGPT, and Gemini.
 
-- **1-click tastytrade on Claude / Gemini:** connect `https://spicy.trade/mcp/tastytrade`.
+- **1-click tastytrade on Claude / ChatGPT / Gemini (Pro):** connect `https://spicy.trade/mcp/tastytrade`.
 - **Public research and daily brief, no account needed:**
 
 ```bash
@@ -23,7 +23,7 @@ codex mcp add spicytrade --url https://spicy.trade/mcp
 agy mcp add spicytrade https://spicy.trade/mcp
 ```
 
-Free covers research with no account and, on your own tastytrade login, live quotes, chains, Greeks and guarded defined-risk orders for 1 brokerage account. [SpicyTrade Pro](https://spicy.trade/pricing) (`$10/mo` or `$99/yr`, 14-day free trial) emails you when something happens to a position you hold (a new SEC filing, a catalyst, a date you set, expiry), beside your own reason for holding it. It also adds multi-account and multi-broker access. Local CLI setup: [spicy.trade/connect](https://spicy.trade/connect). Nothing it returns is investment advice.
+Free covers public research with no account and 1 local read-only brokerage account via CLI. [SpicyTrade Pro](https://spicy.trade/pricing) (`$10/mo` or `$99/yr`, 30-day free trial) unlocks hosted `/mcp/tastytrade`, guarded defined-risk orders, multi-account and multi-broker access, and email/agent alerts on positions you hold (new SEC filings, catalysts, dates, expiry, and EOD moves beside your reason for holding). Local CLI setup: [spicy.trade/connect](https://spicy.trade/connect). Nothing it returns is investment advice.
 
 ## Features
 
